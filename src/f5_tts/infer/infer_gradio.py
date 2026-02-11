@@ -128,6 +128,71 @@ def load_text_from_file(file):
     return gr.update(value=text)
 
 
+def generate_srt(text, audio_duration, segments=None):
+    """Generate SRT subtitle file from text and audio duration.
+    
+    Args:
+        text: The text content to convert to subtitles
+        audio_duration: Duration of the audio in seconds
+        segments: Optional list of (text, duration) tuples for multi-style generation
+    
+    Returns:
+        Path to the generated SRT file
+    """
+    with tempfile.NamedTemporaryFile(mode='w', suffix=".srt", delete=False, encoding='utf-8', **tempfile_kwargs) as f:
+        srt_path = f.name
+        
+        if segments:
+            # Multi-style generation with segment boundaries
+            current_time = 0.0
+            for idx, (segment_text, segment_duration) in enumerate(segments, 1):
+                start_time = current_time
+                end_time = current_time + segment_duration
+                
+                # Format timestamps as HH:MM:SS,mmm
+                start_ts = format_timestamp(start_time)
+                end_ts = format_timestamp(end_time)
+                
+                f.write(f"{idx}\n")
+                f.write(f"{start_ts} --> {end_ts}\n")
+                f.write(f"{segment_text.strip()}\n\n")
+                
+                current_time = end_time
+        else:
+            # Basic generation - split text into sentences
+            sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+            if not sentences:
+                sentences = [text]
+            
+            time_per_sentence = audio_duration / len(sentences)
+            current_time = 0.0
+            
+            for idx, sentence in enumerate(sentences, 1):
+                start_time = current_time
+                end_time = min(current_time + time_per_sentence, audio_duration)
+                
+                # Format timestamps as HH:MM:SS,mmm
+                start_ts = format_timestamp(start_time)
+                end_ts = format_timestamp(end_time)
+                
+                f.write(f"{idx}\n")
+                f.write(f"{start_ts} --> {end_ts}\n")
+                f.write(f"{sentence.strip()}\n\n")
+                
+                current_time = end_time
+    
+    return srt_path
+
+
+def format_timestamp(seconds):
+    """Format seconds as SRT timestamp (HH:MM:SS,mmm)."""
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    millis = round((seconds % 1) * 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
 @lru_cache(maxsize=1000)  # NOTE. need to ensure params of infer() hashable
 @gpu_decorator
 def infer(
@@ -282,6 +347,7 @@ with gr.Blocks() as app_tts:
 
     audio_output = gr.Audio(label="Synthesized Audio")
     spectrogram_output = gr.Image(label="Spectrogram")
+    srt_output = gr.File(label="Download SRT Subtitle")
 
     @gpu_decorator
     def basic_tts(
@@ -309,7 +375,16 @@ with gr.Blocks() as app_tts:
             nfe_step=nfe_slider,
             speed=speed_slider,
         )
-        return audio_out, spectrogram_path, ref_text_out, used_seed
+        
+        # Generate SRT file
+        if audio_out and gen_text_input:
+            sample_rate, audio_data = audio_out
+            audio_duration = len(audio_data) / sample_rate
+            srt_path = generate_srt(gen_text_input, audio_duration)
+        else:
+            srt_path = None
+        
+        return audio_out, spectrogram_path, ref_text_out, used_seed, srt_path
 
     gen_text_file.upload(
         load_text_from_file,
@@ -342,7 +417,7 @@ with gr.Blocks() as app_tts:
             nfe_slider,
             speed_slider,
         ],
-        outputs=[audio_output, spectrogram_output, ref_text_input, seed_input],
+        outputs=[audio_output, spectrogram_output, ref_text_input, seed_input, srt_output],
     )
 
 
@@ -582,6 +657,7 @@ with gr.Blocks() as app_multistyle:
 
     # Output audio
     audio_output_multistyle = gr.Audio(label="Synthesized Audio")
+    srt_output_multistyle = gr.File(label="Download SRT Subtitle")
 
     # Used seed gallery
     cherrypick_interface_multistyle = gr.Textbox(
@@ -680,14 +756,25 @@ with gr.Blocks() as app_multistyle:
         # Concatenate all audio segments
         if generated_audio_segments:
             final_audio_data = np.concatenate(generated_audio_segments)
+            
+            # Generate SRT file with segment boundaries
+            srt_segments = []
+            for segment, audio_data in zip(segments, generated_audio_segments):
+                segment_duration = len(audio_data) / sr
+                srt_segments.append((segment["text"], segment_duration))
+            
+            total_duration = sum(len(audio_data) / sr for audio_data in generated_audio_segments)
+            srt_path = generate_srt("", total_duration, segments=srt_segments)
+            
             return (
                 [(sr, final_audio_data)]
                 + [speech_types[name]["ref_text"] for name in speech_types]
                 + [inference_meta_data]
+                + [srt_path]
             )
         else:
             gr.Warning("No audio generated.")
-            return [None] + [speech_types[name]["ref_text"] for name in speech_types] + [None]
+            return [None] + [speech_types[name]["ref_text"] for name in speech_types] + [None] + [None]
 
     generate_multistyle_btn.click(
         generate_multistyle_speech,
@@ -700,7 +787,7 @@ with gr.Blocks() as app_multistyle:
         + [
             remove_silence_multistyle,
         ],
-        outputs=[audio_output_multistyle] + speech_type_ref_texts + [cherrypick_interface_multistyle],
+        outputs=[audio_output_multistyle] + speech_type_ref_texts + [cherrypick_interface_multistyle, srt_output_multistyle],
     )
 
     # Validation function to disable Generate button if speech types are missing
